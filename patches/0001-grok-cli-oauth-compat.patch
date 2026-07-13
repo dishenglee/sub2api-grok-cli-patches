@@ -1,0 +1,548 @@
+diff --git a/backend/internal/handler/admin/account_handler.go b/backend/internal/handler/admin/account_handler.go
+index a4b0773..1cb09c7 100644
+--- a/backend/internal/handler/admin/account_handler.go
++++ b/backend/internal/handler/admin/account_handler.go
+@@ -965,8 +965,10 @@ func (h *AccountHandler) Delete(c *gin.Context) {
+ // TestAccountRequest represents the request body for testing an account
+ type TestAccountRequest struct {
+ 	ModelID string `json:"model_id"`
+-	Prompt  string `json:"prompt"`
+-	Mode    string `json:"mode"`
++	// Model is accepted as an alias of model_id for admin UI / API clients.
++	Model  string `json:"model"`
++	Prompt string `json:"prompt"`
++	Mode   string `json:"mode"`
+ }
+ 
+ type SyncFromCRSRequest struct {
+@@ -995,9 +997,13 @@ func (h *AccountHandler) Test(c *gin.Context) {
+ 	var req TestAccountRequest
+ 	// Allow empty body, model_id is optional
+ 	_ = c.ShouldBindJSON(&req)
++	modelID := strings.TrimSpace(req.ModelID)
++	if modelID == "" {
++		modelID = strings.TrimSpace(req.Model)
++	}
+ 
+ 	// Use AccountTestService to test the account with SSE streaming
+-	if err := h.accountTestService.TestAccountConnection(c, accountID, req.ModelID, req.Prompt, req.Mode); err != nil {
++	if err := h.accountTestService.TestAccountConnection(c, accountID, modelID, req.Prompt, req.Mode); err != nil {
+ 		// Error already sent via SSE, just log
+ 		return
+ 	}
+diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
+index 62cb5a2..32de55c 100644
+--- a/backend/internal/service/account.go
++++ b/backend/internal/service/account.go
+@@ -1289,6 +1289,71 @@ func isOfficialGrokAPIBaseURL(raw string) bool {
+ 	return path == "" || path == strings.TrimRight(defaultURL.Path, "/")
+ }
+ 
++// GetGrokCLIHeaders returns optional CLI headers from credentials.headers.
++// Accepted shape: object of string-to-string. Non-string values are ignored.
++// Values must never be logged.
++func (a *Account) GetGrokCLIHeaders() map[string]string {
++	if a == nil || !a.IsGrok() || a.Credentials == nil {
++		return nil
++	}
++	return stringMappingFromRaw(a.Credentials["headers"])
++}
++
++// normalizeGrokCLICredentials fills expires_at from CLIProxyAPI-style "expired"
++// when expires_at is missing, so token refresh / request-path refresh work.
++func normalizeGrokCLICredentials(creds map[string]any) {
++	if creds == nil {
++		return
++	}
++	if _, ok := creds["expires_at"]; ok {
++		// Keep explicit expires_at, but still accept empty string as missing.
++		switch v := creds["expires_at"].(type) {
++		case string:
++			if strings.TrimSpace(v) != "" {
++				return
++			}
++		case nil:
++			// continue
++		default:
++			return
++		}
++	}
++	raw, ok := creds["expired"]
++	if !ok || raw == nil {
++		return
++	}
++	switch v := raw.(type) {
++	case string:
++		s := strings.TrimSpace(v)
++		if s == "" {
++			return
++		}
++		if t, err := time.Parse(time.RFC3339, s); err == nil {
++			creds["expires_at"] = t.UTC().Format(time.RFC3339)
++			return
++		}
++		if ts, err := strconv.ParseInt(s, 10, 64); err == nil && ts > 0 {
++			creds["expires_at"] = time.Unix(ts, 0).UTC().Format(time.RFC3339)
++		}
++	case float64:
++		if v > 0 {
++			creds["expires_at"] = time.Unix(int64(v), 0).UTC().Format(time.RFC3339)
++		}
++	case int64:
++		if v > 0 {
++			creds["expires_at"] = time.Unix(v, 0).UTC().Format(time.RFC3339)
++		}
++	case int:
++		if v > 0 {
++			creds["expires_at"] = time.Unix(int64(v), 0).UTC().Format(time.RFC3339)
++		}
++	case json.Number:
++		if ts, err := v.Int64(); err == nil && ts > 0 {
++			creds["expires_at"] = time.Unix(ts, 0).UTC().Format(time.RFC3339)
++		}
++	}
++}
++
+ func (a *Account) GetGrokAccessToken() string {
+ 	if !a.IsGrok() {
+ 		return ""
+diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
+index e62f459..dd118ec 100644
+--- a/backend/internal/service/account_test_service.go
++++ b/backend/internal/service/account_test_service.go
+@@ -663,8 +663,14 @@ func (s *AccountTestService) testGrokAccountConnection(c *gin.Context, account *
+ 	}
+ 
+ 	testModelID := strings.TrimSpace(modelID)
+-	if testModelID == "" {
+-		testModelID = "grok-4.3"
++	if testModelID == "" || testModelID == "grok" {
++		// Default to a CLI-friendly model. grok-4.3 often returns 402
++		// personal-team-blocked for subscription/CLI accounts.
++		if account != nil && account.IsGrokOAuth() {
++			testModelID = "grok-4.5"
++		} else {
++			testModelID = "grok-4.3"
++		}
+ 	}
+ 	if mapped := strings.TrimSpace(account.GetMappedModel(testModelID)); mapped != "" {
+ 		testModelID = mapped
+@@ -719,7 +725,7 @@ func (s *AccountTestService) testGrokAccountConnection(c *gin.Context, account *
+ 	req.Header.Set("Content-Type", "application/json")
+ 	req.Header.Set("Accept", "application/json, text/event-stream")
+ 	req.Header.Set("Authorization", "Bearer "+authToken)
+-	applyGrokCLIHeaders(req.Header)
++	applyGrokCLIHeaders(req.Header, account)
+ 
+ 	proxyURL := ""
+ 	if account.ProxyID != nil && account.Proxy != nil {
+diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
+index 52e5ce7..c94cd2d 100644
+--- a/backend/internal/service/admin_account.go
++++ b/backend/internal/service/admin_account.go
+@@ -96,6 +96,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
+ 	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+ 		return nil, err
+ 	}
++	if input.Platform == PlatformGrok {
++		normalizeGrokCLICredentials(input.Credentials)
++	}
+ 
+ 	account := &Account{
+ 		Name:        input.Name,
+@@ -231,6 +234,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 		if err := NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
+ 			return nil, err
+ 		}
++		if account.Platform == PlatformGrok {
++			normalizeGrokCLICredentials(account.Credentials)
++		}
+ 	}
+ 	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
+ 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
+@@ -453,6 +459,13 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
+ 	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+ 		return nil, err
+ 	}
++	// Best-effort Grok CLI field normalization for bulk credential patches.
++	// Safe for non-Grok accounts: only fills expires_at when expired is present.
++	if input.Credentials != nil {
++		if _, hasExpired := input.Credentials["expired"]; hasExpired {
++			normalizeGrokCLICredentials(input.Credentials)
++		}
++	}
+ 
+ 	// Prepare bulk updates for columns and JSONB fields.
+ 	repoUpdates := AccountBulkUpdate{
+diff --git a/backend/internal/service/grok_media.go b/backend/internal/service/grok_media.go
+index 01101ef..595767d 100644
+--- a/backend/internal/service/grok_media.go
++++ b/backend/internal/service/grok_media.go
+@@ -333,7 +333,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
+ 	}
+ 	upstreamReq.Header.Set("Authorization", "Bearer "+token)
+ 	upstreamReq.Header.Set("Accept", "application/json")
+-	applyGrokCLIHeaders(upstreamReq.Header)
++	applyGrokCLIHeaders(upstreamReq.Header, account)
+ 	if endpoint.RequiresRequestBody() {
+ 		contentType = strings.TrimSpace(contentType)
+ 		if contentType == "" {
+diff --git a/backend/internal/service/grok_quota_service.go b/backend/internal/service/grok_quota_service.go
+index 17e91da..7f68df5 100644
+--- a/backend/internal/service/grok_quota_service.go
++++ b/backend/internal/service/grok_quota_service.go
+@@ -82,7 +82,7 @@ func (s *GrokQuotaService) ProbeUsage(ctx context.Context, accountID int64) (*Gr
+ 	req.Header.Set("Authorization", "Bearer "+token)
+ 	req.Header.Set("Content-Type", "application/json")
+ 	req.Header.Set("Accept", "application/json")
+-	applyGrokCLIHeaders(req.Header)
++	applyGrokCLIHeaders(req.Header, account)
+ 
+ 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
+ 	if err != nil {
+diff --git a/backend/internal/service/grok_token_provider.go b/backend/internal/service/grok_token_provider.go
+index f19ee42..6b6db1a 100644
+--- a/backend/internal/service/grok_token_provider.go
++++ b/backend/internal/service/grok_token_provider.go
+@@ -133,14 +133,31 @@ func (p *GrokTokenProvider) markTempUnschedulable(account *Account, refreshErr e
+ 	if refreshErr != nil {
+ 		redactedErr = logredact.RedactText(refreshErr.Error())
+ 	}
++	bgCtx := context.Background()
+ 	if isNonRetryableRefreshError(refreshErr) {
+-		if err := p.accountRepo.SetError(context.Background(), account.ID, "grok token refresh failed (non-retryable): "+redactedErr); err != nil {
++		// Permanent credential failure: hard-disable scheduling so the account
++		// is not selected again until an operator re-imports credentials.
++		if err := p.accountRepo.SetError(bgCtx, account.ID, "grok token refresh failed (non-retryable): "+redactedErr); err != nil {
+ 			slog.Warn(grokTokenProviderLogComponent+".set_error_status_failed", "account_id", account.ID, "error", err)
+ 		}
++		// Also set a far temp-unschedulable marker for sticky/in-memory caches.
++		far := now.Add(24 * time.Hour)
++		if err := p.accountRepo.SetTempUnschedulable(bgCtx, account.ID, far, "grok credentials unauthorized (non-retryable refresh): "+redactedErr); err != nil {
++			slog.Warn(grokTokenProviderLogComponent+".set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
++		}
++		if p.tempUnschedCache != nil {
++			state := &TempUnschedState{
++				UntilUnix:       far.Unix(),
++				TriggeredAtUnix: now.Unix(),
++				ErrorMessage:    grokTempUnschedulableErrorCode + ": non-retryable: " + redactedErr,
++			}
++			if err := p.tempUnschedCache.SetTempUnsched(bgCtx, account.ID, state); err != nil {
++				slog.Warn(grokTokenProviderLogComponent+".temp_unsched_cache_set_failed", "account_id", account.ID, "error", err)
++			}
++		}
+ 		return
+ 	}
+ 	reason := "grok token refresh failed on request path: " + redactedErr
+-	bgCtx := context.Background()
+ 	if err := p.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
+ 		slog.Warn(grokTokenProviderLogComponent+".set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
+ 		return
+diff --git a/backend/internal/service/openai_gateway_cc_pipeline.go b/backend/internal/service/openai_gateway_cc_pipeline.go
+index 690b999..2ee4b3a 100644
+--- a/backend/internal/service/openai_gateway_cc_pipeline.go
++++ b/backend/internal/service/openai_gateway_cc_pipeline.go
+@@ -197,7 +197,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
+ 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效）
+ 	account.ApplyHeaderOverrides(upstreamReq.Header)
+ 	if account.Platform == PlatformGrok {
+-		applyGrokCLIHeaders(upstreamReq.Header)
++		// Defaults first, then credentials.headers (override), then cache identity
++		// which must win over any client/credential x-grok-conv-id.
++		applyGrokCLIHeaders(upstreamReq.Header, account)
+ 		applyGrokCacheHeaders(upstreamReq.Header, grokCacheIdentity)
+ 	}
+ 
+diff --git a/backend/internal/service/openai_gateway_grok.go b/backend/internal/service/openai_gateway_grok.go
+index 379b586..1148b45 100644
+--- a/backend/internal/service/openai_gateway_grok.go
++++ b/backend/internal/service/openai_gateway_grok.go
+@@ -716,7 +716,7 @@ func buildGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Acc
+ 	req.Header.Set("Authorization", "Bearer "+token)
+ 	req.Header.Set("Content-Type", "application/json")
+ 	req.Header.Set("Accept", "application/json, text/event-stream")
+-	applyGrokCLIHeaders(req.Header)
++	applyGrokCLIHeaders(req.Header, account)
+ 	applyGrokCacheHeaders(req.Header, cacheIdentity)
+ 	if c != nil {
+ 		if v := c.GetHeader("OpenAI-Beta"); strings.TrimSpace(v) != "" {
+@@ -728,12 +728,29 @@ func buildGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Acc
+ 
+ // applyGrokCLIHeaders identifies subscription traffic as a supported Grok CLI
+ // version. The CLI gateway rejects otherwise valid OAuth requests without it.
+-func applyGrokCLIHeaders(headers http.Header) {
++// Account credentials.headers (string-to-string) are applied after defaults so
++// CLIProxyAPI-style auth files can override User-Agent / client version / etc.
++// Authorization and Content-Type are never taken from credentials.
++func applyGrokCLIHeaders(headers http.Header, account *Account) {
+ 	if headers == nil {
+ 		return
+ 	}
+ 	headers.Set("User-Agent", grokUpstreamUserAgent)
+ 	headers.Set("X-Grok-Client-Version", grokCLIVersion)
++	if account == nil {
++		return
++	}
++	for name, value := range account.GetGrokCLIHeaders() {
++		name = strings.TrimSpace(name)
++		if name == "" || strings.TrimSpace(value) == "" {
++			continue
++		}
++		lower := strings.ToLower(name)
++		if lower == "authorization" || lower == "content-type" || lower == "content-length" || lower == "host" {
++			continue
++		}
++		headers.Set(name, value)
++	}
+ }
+ 
+ func (s *OpenAIGatewayService) updateGrokUsageSnapshot(ctx context.Context, account *Account, snapshot *xai.QuotaSnapshot) {
+@@ -914,11 +931,29 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
+ 	}
+ 	now := time.Now()
+ 	s.updateGrokUsageSnapshot(ctx, account, parseGrokQuotaSnapshot(headers, statusCode, now))
++	bodyText := strings.ToLower(string(responseBody))
+ 	switch statusCode {
+ 	case http.StatusUnauthorized:
++		// Permanent auth failures (revoked refresh / no auth context) get a hard error.
++		if strings.Contains(bodyText, "invalid_grant") ||
++			strings.Contains(bodyText, "refresh token has been revoked") ||
++			strings.Contains(bodyText, "no auth context") ||
++			strings.Contains(bodyText, "invalid or expired credentials") {
++			s.disableGrokAccount(ctx, account, "grok credentials unauthorized (permanent): "+truncateForReason(string(responseBody), 180))
++			return
++		}
+ 		s.tempUnscheduleGrok(ctx, account, 10*time.Minute, "grok credentials unauthorized")
+ 	case http.StatusForbidden:
++		// spending-limit / entitlement denials should stay unschedulable longer
++		if strings.Contains(bodyText, "spending-limit") ||
++			strings.Contains(bodyText, "personal-team-blocked") ||
++			strings.Contains(bodyText, "subscription") {
++			s.tempUnscheduleGrok(ctx, account, 2*time.Hour, "grok access or entitlement denied")
++			return
++		}
+ 		s.tempUnscheduleGrok(ctx, account, 30*time.Minute, "grok access or entitlement denied")
++	case http.StatusPaymentRequired:
++		s.tempUnscheduleGrok(ctx, account, 2*time.Hour, "grok payment required / spending limit")
+ 	case http.StatusTooManyRequests:
+ 		// updateGrokUsageSnapshot installs both runtime and durable rate-limit state.
+ 	default:
+@@ -926,7 +961,26 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
+ 			s.tempUnscheduleGrok(ctx, account, 2*time.Minute, "grok upstream temporary error")
+ 		}
+ 	}
+-	_ = responseBody
++}
++
++func (s *OpenAIGatewayService) disableGrokAccount(ctx context.Context, account *Account, reason string) {
++	if s == nil || account == nil {
++		return
++	}
++	s.tempUnscheduleGrok(ctx, account, 24*time.Hour, reason)
++	if s.accountRepo != nil {
++		stateCtx, cancel := openAIAccountStateContext(ctx)
++		defer cancel()
++		_ = s.accountRepo.SetError(stateCtx, account.ID, reason)
++	}
++}
++
++func truncateForReason(s string, max int) string {
++	s = strings.TrimSpace(s)
++	if max <= 0 || len(s) <= max {
++		return s
++	}
++	return s[:max] + "..."
+ }
+ 
+ func (s *OpenAIGatewayService) tempUnscheduleGrok(ctx context.Context, account *Account, cooldown time.Duration, reason string) {
+diff --git a/backend/internal/service/openai_gateway_grok_test.go b/backend/internal/service/openai_gateway_grok_test.go
+index 71e427c..090a24a 100644
+--- a/backend/internal/service/openai_gateway_grok_test.go
++++ b/backend/internal/service/openai_gateway_grok_test.go
+@@ -287,6 +287,186 @@ func TestBuildGrokResponsesRequestRejectsUnsafeAccountBaseURL(t *testing.T) {
+ 	require.Contains(t, err.Error(), "invalid base url")
+ }
+ 
++func TestGetGrokCLIHeadersReadsStringMapAndIgnoresNonStrings(t *testing.T) {
++	t.Parallel()
++
++	account := &Account{
++		Platform: PlatformGrok,
++		Type:     AccountTypeOAuth,
++		Credentials: map[string]any{
++			"headers": map[string]any{
++				"User-Agent":               "grok-shell/0.2.93 (linux; x86_64)",
++				"x-authenticateresponse":   "authenticate-response",
++				"x-grok-client-identifier": "grok-shell",
++				"x-grok-client-version":    "0.2.93",
++				"x-xai-token-auth":         "xai-grok-cli",
++				"skip-me":                  42,
++			},
++		},
++	}
++	headers := account.GetGrokCLIHeaders()
++	require.Equal(t, "grok-shell/0.2.93 (linux; x86_64)", headers["User-Agent"])
++	require.Equal(t, "authenticate-response", headers["x-authenticateresponse"])
++	require.Equal(t, "grok-shell", headers["x-grok-client-identifier"])
++	require.Equal(t, "0.2.93", headers["x-grok-client-version"])
++	require.Equal(t, "xai-grok-cli", headers["x-xai-token-auth"])
++	_, hasSkip := headers["skip-me"]
++	require.False(t, hasSkip)
++
++	require.Nil(t, (&Account{Platform: PlatformOpenAI, Credentials: map[string]any{
++		"headers": map[string]any{"User-Agent": "should-not-apply"},
++	}}).GetGrokCLIHeaders())
++	require.Nil(t, (&Account{Platform: PlatformGrok, Credentials: map[string]any{}}).GetGrokCLIHeaders())
++}
++
++func TestNormalizeGrokCLICredentialsFillsExpiresAtFromExpired(t *testing.T) {
++	t.Parallel()
++
++	creds := map[string]any{
++		"access_token":  "tok",
++		"refresh_token": "ref",
++		"expired":       "2026-07-13T08:51:34Z",
++	}
++	normalizeGrokCLICredentials(creds)
++	require.Equal(t, "2026-07-13T08:51:34Z", creds["expires_at"])
++
++	// existing expires_at wins
++	creds2 := map[string]any{
++		"expired":    "2026-07-13T08:51:34Z",
++		"expires_at": "2026-07-14T00:00:00Z",
++	}
++	normalizeGrokCLICredentials(creds2)
++	require.Equal(t, "2026-07-14T00:00:00Z", creds2["expires_at"])
++}
++
++func TestBuildGrokResponsesRequestAppliesCredentialsHeadersOverDefaults(t *testing.T) {
++	account := &Account{
++		Platform: PlatformGrok,
++		Type:     AccountTypeOAuth,
++		Credentials: map[string]any{
++			"base_url": xai.DefaultCLIBaseURL,
++			"headers": map[string]any{
++				"User-Agent":               "grok-shell/0.2.93 (linux; x86_64)",
++				"x-authenticateresponse":   "authenticate-response",
++				"x-grok-client-identifier": "grok-shell",
++				"x-grok-client-version":    "0.2.93",
++				"x-xai-token-auth":         "xai-grok-cli",
++				"Authorization":            "Bearer should-not-override",
++				"Content-Type":             "text/plain",
++			},
++		},
++	}
++
++	req, err := buildGrokResponsesRequest(context.Background(), nil, account, []byte(`{"model":"grok-4.3"}`), "access-token", "cache-id")
++	require.NoError(t, err)
++	require.Equal(t, xai.DefaultCLIBaseURL+"/responses", req.URL.String())
++	require.Equal(t, "Bearer access-token", req.Header.Get("Authorization"))
++	require.Equal(t, "application/json", req.Header.Get("Content-Type"))
++	require.Equal(t, "grok-shell/0.2.93 (linux; x86_64)", req.Header.Get("User-Agent"))
++	require.Equal(t, "0.2.93", req.Header.Get("X-Grok-Client-Version"))
++	require.Equal(t, "authenticate-response", req.Header.Get("x-authenticateresponse"))
++	require.Equal(t, "grok-shell", req.Header.Get("x-grok-client-identifier"))
++	require.Equal(t, "xai-grok-cli", req.Header.Get("x-xai-token-auth"))
++	require.Equal(t, "cache-id", req.Header.Get(grokConversationIDHeader))
++}
++
++func TestBuildGrokResponsesRequestKeepsDefaultCLIHeadersWithoutCredentialsHeaders(t *testing.T) {
++	account := &Account{
++		Platform: PlatformGrok,
++		Type:     AccountTypeOAuth,
++		Credentials: map[string]any{
++			"base_url": xai.DefaultCLIBaseURL,
++		},
++	}
++	req, err := buildGrokResponsesRequest(context.Background(), nil, account, []byte(`{"model":"grok-4.3"}`), "access-token", "")
++	require.NoError(t, err)
++	require.Equal(t, grokUpstreamUserAgent, req.Header.Get("User-Agent"))
++	require.Equal(t, grokCLIVersion, req.Header.Get("X-Grok-Client-Version"))
++	require.Empty(t, req.Header.Get("x-xai-token-auth"))
++}
++
++func TestSendCCUpstreamRequestAppliesGrokCredentialsHeaders(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
++
++	account := &Account{
++		ID:       61,
++		Platform: PlatformGrok,
++		Type:     AccountTypeOAuth,
++		Credentials: map[string]any{
++			"base_url": xai.DefaultCLIBaseURL,
++			"headers": map[string]any{
++				"User-Agent":               "grok-shell/0.2.93 (linux; x86_64)",
++				"x-authenticateresponse":   "authenticate-response",
++				"x-grok-client-identifier": "grok-shell",
++				"x-grok-client-version":    "0.2.93",
++				"x-xai-token-auth":         "xai-grok-cli",
++			},
++		},
++	}
++	upstream := &httpUpstreamRecorder{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"application/json"}},
++		Body:       io.NopCloser(strings.NewReader(`{"id":"ok"}`)),
++	}}
++	svc := &OpenAIGatewayService{httpUpstream: upstream}
++
++	targetURL, err := xai.BuildChatCompletionsURL(account.GetGrokBaseURL())
++	require.NoError(t, err)
++	resp, err := svc.sendCCUpstreamRequest(context.Background(), c, account, targetURL, []byte(`{"model":"grok"}`), false, "access-token", "sub2api-grok/1.0", "cc-cache")
++	require.NoError(t, err)
++	require.NotNil(t, resp)
++	_ = resp.Body.Close()
++
++	require.Equal(t, "grok-shell/0.2.93 (linux; x86_64)", upstream.lastReq.Header.Get("User-Agent"))
++	require.Equal(t, "0.2.93", upstream.lastReq.Header.Get("X-Grok-Client-Version"))
++	require.Equal(t, "authenticate-response", upstream.lastReq.Header.Get("x-authenticateresponse"))
++	require.Equal(t, "grok-shell", upstream.lastReq.Header.Get("x-grok-client-identifier"))
++	require.Equal(t, "xai-grok-cli", upstream.lastReq.Header.Get("x-xai-token-auth"))
++	require.Equal(t, "Bearer access-token", upstream.lastReq.Header.Get("Authorization"))
++	require.Equal(t, "cc-cache", upstream.lastReq.Header.Get(grokConversationIDHeader))
++}
++
++func TestSendCCUpstreamRequestDoesNotApplyGrokCredentialsHeadersOnNonGrok(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
++
++	account := &Account{
++		ID:       62,
++		Platform: PlatformOpenAI,
++		Type:     AccountTypeAPIKey,
++		Credentials: map[string]any{
++			"api_key":  "sk-test",
++			"base_url": "https://api.openai.com/v1",
++			"headers": map[string]any{
++				"User-Agent":       "grok-shell/0.2.93 (linux; x86_64)",
++				"x-xai-token-auth": "xai-grok-cli",
++			},
++		},
++	}
++	upstream := &httpUpstreamRecorder{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"application/json"}},
++		Body:       io.NopCloser(strings.NewReader(`{"id":"ok"}`)),
++	}}
++	svc := &OpenAIGatewayService{httpUpstream: upstream}
++
++	resp, err := svc.sendCCUpstreamRequest(context.Background(), c, account, "https://api.openai.com/v1/chat/completions", []byte(`{"model":"gpt-4o"}`), false, "sk-test", "custom-ua", "")
++	require.NoError(t, err)
++	require.NotNil(t, resp)
++	_ = resp.Body.Close()
++
++	require.Equal(t, "custom-ua", upstream.lastReq.Header.Get("User-Agent"))
++	require.Empty(t, upstream.lastReq.Header.Get("X-Grok-Client-Version"))
++	require.Empty(t, upstream.lastReq.Header.Get("x-xai-token-auth"))
++}
++
+ func TestGrokMediaGenerationGateCoversImagesAndVideo(t *testing.T) {
+ 	tests := []struct {
+ 		name     string
